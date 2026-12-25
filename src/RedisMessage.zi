@@ -1,0 +1,7 @@
+/// A text published to a channel.
+public class RedisMessage {
+    public string channel;
+    public string text;
+
+    public constructor(this.channel, this.text);
+}

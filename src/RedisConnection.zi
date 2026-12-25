@@ -1,0 +1,219 @@
+import Std.Io.ByteBuffer;
+import Std.Net.{ByteStream, NetError, TcpStream};
+import Std.Time.Clock;
+import Std.Tls.{TlsConfig, TlsStream};
+
+// One connection speaking RESP, Redis's own protocol: a command goes out as a list of texts and one answer comes back.
+class RedisConnection {
+    ByteStream stream;
+    Bytes buffer = new Bytes(16384);
+    var int filled = 0;
+    var int position = 0;
+    // False once it broke or was left with an answer half read: it is of no more use then.
+    public var bool alive = true;
+    // Clock::millis of the last answer.
+    public var int used = Clock::millis();
+
+    constructor(this.stream);
+
+    public static fn connect(RedisConfig config): Result<RedisConnection> {
+        string place = config.host + ":" + config.port.toString();
+        match (RedisConnection::reach(config)) {
+            Ok(stream) => {
+                RedisConnection c = new RedisConnection(stream);
+                stream.setTimeout(10000);
+                match (c.greet(config)) {
+                    Ok => { return Ok(c); }
+                    Err(e) => {
+                        c.close();
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => { return Err(RedisError::connection("cannot connect to " + place + ": " + e.message())); }
+        }
+    }
+
+    static fn reach(RedisConfig config): Result<ByteStream> {
+        if (!config.tls) {
+            TcpStream plain = try TcpStream::connect(config.host, config.port);
+            return Ok(plain);
+        }
+        TlsStream secure = try TlsStream::connect(config.host, config.port, try TlsConfig::client());
+        return Ok(secure);
+    }
+
+    // The login and the database's number.
+    fn greet(RedisConfig config): Result<void> {
+        if (config.user != "") try this.ask(["AUTH", config.user, config.password]);
+        else if (config.password != "") try this.ask(["AUTH", config.password]);
+        if (config.database != 0) try this.ask(["SELECT", config.database.toString()]);
+        return Ok();
+    }
+
+    fn ask(List<string> words): Result<RedisValue> {
+        try this.send(RedisConnection::texts([words]));
+        RedisValue answer = try this.read();
+        RedisError? refused = answer.asError();
+        if (refused != null) return Err(refused);
+        return Ok(answer);
+    }
+
+    // Commands as they go over the wire.
+    public static fn texts(List<List<string>> commands): Bytes {
+        ByteBuffer out = new ByteBuffer();
+        foreach (commands as words) {
+            RedisConnection::head(out, 42, words.length());
+            foreach (words as word) {
+                RedisConnection::head(out, 36, word.byteLength());
+                out.pushText(word);
+                out.pushText("\r\n");
+            }
+        }
+        return out.toBytes();
+    }
+
+    // The same for one command with words that are not text.
+    public static fn bytes(List<Bytes> words): Bytes {
+        ByteBuffer out = new ByteBuffer();
+        RedisConnection::head(out, 42, words.length());
+        foreach (words as word) {
+            RedisConnection::head(out, 36, word.length());
+            out.pushBytes(word);
+            out.pushText("\r\n");
+        }
+        return out.toBytes();
+    }
+
+    // Several commands may go out in one write; the answers come in the same order.
+    public fn send(Bytes commands): Result<void, RedisError> {
+        match (this.stream.write(commands)) {
+            Ok => { return Ok(); }
+            Err(e) => { return Err(this.broken("sending failed: " + e.message())); }
+        }
+    }
+
+    // *3 or $5 and the end of the line.
+    static fn head(ByteBuffer out, uint8 sign, int count): void {
+        out.push(sign);
+        if (count < 10) out.push((48 + count) as uint8);
+        else out.pushText(count.toString());
+        out.pushText("\r\n");
+    }
+
+    public fn read(): Result<RedisValue, RedisError> {
+        int sign = try this.byte();
+        // +OK and -ERR text, up to the end of the line.
+        if (sign == 43 || sign == 45) {
+            Bytes line = try this.line();
+            if (sign == 43) return Ok(RedisValue::text(line));
+            return Ok(RedisValue::error(line));
+        }
+        int number = try this.number();
+        this.used = Clock::millis();
+        if (sign == 58) return Ok(RedisValue::int(number));
+        if (sign == 36) {
+            if (number < 0) return Ok(RedisValue::nullValue());
+            Bytes data = try this.take(number);
+            try this.take(2);
+            return Ok(RedisValue::text(data));
+        }
+        if (sign == 42) {
+            if (number < 0) return Ok(RedisValue::nullValue());
+            List<RedisValue> list = [];
+            foreach (0..number as i) {
+                RedisValue item = try this.read();
+                list.push(item);
+            }
+            return Ok(RedisValue::list(list));
+        }
+        return Err(this.broken("the server does not speak Redis's protocol"));
+    }
+
+    public fn setTimeout(int ms): void { this.stream.setTimeout(ms); }
+
+    public fn close(): void {
+        this.alive = false;
+        this.stream.close();
+    }
+
+    fn broken(string detail): RedisError {
+        this.close();
+        return RedisError::connection(detail);
+    }
+
+    // ---- the bytes that came ----
+
+    fn more(): Result<void, RedisError> {
+        match (this.stream.read(this.buffer, 0, this.buffer.length())) {
+            Ok(n) => {
+                if (n == 0) return Err(this.broken("the server closed the connection"));
+                this.filled = n;
+                this.position = 0;
+                return Ok();
+            }
+            Err(e) => { return Err(this.broken("reading failed: " + e.message())); }
+        }
+    }
+
+    fn byte(): Result<int, RedisError> {
+        if (this.position == this.filled) try this.more();
+        int b = this.buffer.get(this.position);
+        this.position++;
+        return Ok(b);
+    }
+
+    fn number(): Result<int, RedisError> {
+        // Most numbers are short and already here.
+        var int n = 0;
+        var int at = this.position;
+        while (at < this.filled && at < this.position + 17) {
+            int b = this.buffer.get(at);
+            if (b >= 48 && b <= 57) { n = n * 10 + (b - 48); at++; continue; }
+            if (b != 13 || at + 1 >= this.filled) break;
+            this.position = at + 2;
+            return Ok(n);
+        }
+        return this.anyNumber();
+    }
+
+    fn anyNumber(): Result<int, RedisError> {
+        var int n = 0;
+        var bool negative = false;
+        while (true) {
+            int b = try this.byte();
+            if (b == 13) break;
+            if (b == 45) { negative = true; continue; }
+            if (b < 48 || b > 57) return Err(this.broken("the server does not speak Redis's protocol"));
+            if (n > 922337203685477579) return Err(this.broken("the server sent a number too large"));
+            n = n * 10 + (b - 48);
+        }
+        try this.byte();
+        if (negative) return Ok(-n);
+        return Ok(n);
+    }
+
+    fn line(): Result<Bytes, RedisError> {
+        ByteBuffer out = new ByteBuffer();
+        while (true) {
+            int b = try this.byte();
+            if (b == 13) break;
+            out.push(b as uint8);
+        }
+        try this.byte();
+        return Ok(out.toBytes());
+    }
+
+    fn take(int count): Result<Bytes, RedisError> {
+        Bytes out = new Bytes(count);
+        var int got = 0;
+        while (got < count) {
+            if (this.position == this.filled) try this.more();
+            int part = Int::min(count - got, this.filled - this.position);
+            this.buffer.copyRange(this.position, part, out, got);
+            this.position += part;
+            got += part;
+        }
+        return Ok(out);
+    }
+}

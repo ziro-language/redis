@@ -1,0 +1,87 @@
+import Std.Io.ByteBuffer;
+
+/// Where and how to connect, read from a redis:// or rediss:// URL.
+public class RedisConfig {
+    public string host;
+    public int port;
+    public string user;
+    public string password;
+    public int database;
+    public bool tls;
+
+    constructor(this.host, this.port, this.user, this.password, this.database, this.tls);
+
+    public static fn parse(string url): Result<RedisConfig> {
+        bool tls = url.startsWith("rediss://");
+        if (!tls && !url.startsWith("redis://")) return Err(RedisError::connection("a Redis URL starts with redis:// or rediss://"));
+        var string rest = url.byteSlice(url.byteIndexOf("//") + 2, url.byteLength());
+        var string user = "";
+        var string password = "";
+        int at = rest.byteLastIndexOf("@");
+        if (at >= 0) {
+            string login = rest.byteSlice(0, at);
+            rest = rest.byteSlice(at + 1, rest.byteLength());
+            int colon = login.byteIndexOf(":");
+            // redis://secret@host has only a password.
+            if (colon < 0) password = RedisConfig::decode(login);
+            else {
+                user = RedisConfig::decode(login.byteSlice(0, colon));
+                password = RedisConfig::decode(login.byteSlice(colon + 1, login.byteLength()));
+            }
+        }
+        int question = rest.byteIndexOf("?");
+        if (question >= 0) rest = rest.byteSlice(0, question);
+        var int database = 0;
+        int slash = rest.byteIndexOf("/");
+        if (slash >= 0) {
+            string number = rest.byteSlice(slash + 1, rest.byteLength());
+            rest = rest.byteSlice(0, slash);
+            if (number != "") database = try RedisConfig::number(number, "database");
+        }
+        var int port = 6379;
+        int colon = rest.byteLastIndexOf(":");
+        if (colon >= 0) {
+            port = try RedisConfig::number(rest.byteSlice(colon + 1, rest.byteLength()), "port");
+            rest = rest.byteSlice(0, colon);
+        }
+        if (rest == "") return Err(RedisError::connection("the Redis URL names no host"));
+        return Ok(new RedisConfig(rest, port, user, password, database, tls));
+    }
+
+    static fn number(string text, string what): Result<int> {
+        match (Int::parse(text)) {
+            Ok(n) => { return Ok(n); }
+            Err(e) => { return Err(RedisError::connection("the " + what + " in the Redis URL is not a number: " + text)); }
+        }
+    }
+
+    // %XX back into bytes.
+    static fn decode(string text): string {
+        ByteBuffer out = new ByteBuffer();
+        var int i = 0;
+        while (i < text.byteLength()) {
+            if (text.byteAt(i) == 37 && i + 2 < text.byteLength()) {
+                int high = RedisConfig::hex(text.byteAt(i + 1));
+                int low = RedisConfig::hex(text.byteAt(i + 2));
+                if (high >= 0 && low >= 0) {
+                    out.push((high * 16 + low) as uint8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(text.byteAt(i) as uint8);
+            i++;
+        }
+        match (out.toBytes().toString()) {
+            Ok(t) => { return t; }
+            Err(e) => { return text; }
+        }
+    }
+
+    static fn hex(int b): int {
+        if (b >= 48 && b <= 57) return b - 48;
+        if (b >= 65 && b <= 70) return b - 55;
+        if (b >= 97 && b <= 102) return b - 87;
+        return -1;
+    }
+}

@@ -1,0 +1,330 @@
+import Std.Json.Json;
+import Std.Tasks.{Borrowed, Pool};
+import Std.Time.Clock;
+
+/// A Redis server, or anything that speaks its protocol. Make one and share it: it keeps a few connections that any
+/// number of tasks use in turn. Each method's comment names the command it sends.
+///
+/// ```zi
+/// Redis redis = try Redis::open("redis://127.0.0.1:6379");
+/// try redis.set("code:ada", "4821", seconds: 300);
+/// string? code = try redis.get("code:ada");
+/// ```
+public class Redis {
+    RedisConfig config;
+    Pool<RedisConnection> pool;
+
+    constructor(this.config, this.pool);
+
+    /// The URL is redis://user:password@host:port/database; rediss:// uses TLS. Port 6379 and database 0 are the
+    /// defaults, and special characters in the name or password are percent-encoded. One connection is made right
+    /// away, so a wrong address or password is reported here.
+    public static fn open(string url, int maxConnections = 10): Result<Redis> {
+        RedisConfig config = try RedisConfig::parse(url);
+        Redis redis = new Redis(config, new Pool<RedisConnection>(fn() => RedisConnection::connect(config), maxConnections));
+        try redis.command(["PING"]);
+        return Ok(redis);
+    }
+
+    // ---- any command ----
+
+    /// Any command, one word for each part: redis.command(["ZADD", "scores", "10", "ada"]). A refusal of the server is
+    /// an Err.
+    public fn command(List<string> words): Result<RedisValue> { return this.send(RedisConnection::texts([words])); }
+
+    /// Several commands sent together, which waits for the network once. The answers come in the same order; one that
+    /// the server refused is an answer too, and asError() gives it.
+    public fn commands(List<List<string>> list): Result<List<RedisValue>> {
+        List<RedisValue> none = [];
+        if (list.length() == 0) return Ok(none);
+        using (Borrowed<RedisConnection> b = try this.borrow()) {
+            Result<List<RedisValue>> answers = Redis::exchange(b.item, RedisConnection::texts(list), list.length());
+            if (!b.item.alive) b.drop();
+            return answers;
+        }
+    }
+
+    static fn exchange(RedisConnection c, Bytes commands, int count): Result<List<RedisValue>> {
+        try c.send(commands);
+        List<RedisValue> out = [];
+        foreach (0..count as i) {
+            RedisValue answer = try c.read();
+            out.push(answer);
+        }
+        return Ok(out);
+    }
+
+    fn send(Bytes command, int waitMillis = 0): Result<RedisValue> {
+        using (Borrowed<RedisConnection> b = try this.borrow()) {
+            if (waitMillis > 0) b.item.setTimeout(waitMillis);
+            Result<List<RedisValue>> answers = Redis::exchange(b.item, command, 1);
+            if (!b.item.alive) b.drop();
+            else if (waitMillis > 0) b.item.setTimeout(10000);
+            RedisValue answer = (try answers).get(0);
+            RedisError? refused = answer.asError();
+            if (refused != null) return Err(refused);
+            return Ok(answer);
+        }
+    }
+
+    // A connection that rested for a while may have been closed by the server or a firewall: a PING finds out before a
+    // command is lost on it.
+    fn borrow(): Result<Borrowed<RedisConnection>> {
+        while (true) {
+            Borrowed<RedisConnection> b = try this.pool.borrow();
+            if (Clock::millis() - b.item.used < 15000) return Ok(b);
+            match (Redis::exchange(b.item, RedisConnection::texts([["PING"]]), 1)) {
+                Ok(answer) => { return Ok(b); }
+                Err(e) => {
+                    b.drop();
+                    b.dispose();
+                }
+            }
+        }
+    }
+
+    fn number(List<string> words): Result<int> {
+        RedisValue answer = try this.command(words);
+        return Ok(answer.asInt() ?? 0);
+    }
+
+    // ---- texts ----
+
+    /// GET: the text, or null when there is none.
+    public fn get(string key): Result<string?> {
+        RedisValue answer = try this.command(["GET", key]);
+        return Ok(answer.asString());
+    }
+
+    /// SET, with EX when seconds is given: the key is gone after that many seconds. Without, it stays.
+    public fn set(string key, string value, int seconds = 0): Result<void> { 
+        List<string> words = ["SET", key, value];
+        if (seconds > 0) {
+            words.push("EX");
+            words.push(seconds.toString());
+        }
+        try this.command(words);
+        return Ok();
+    }
+
+    /// GET for something that is not text, such as a picture.
+    public fn getBytes(string key): Result<Bytes?> {
+        RedisValue answer = try this.command(["GET", key]);
+        return Ok(answer.asBytes());
+    }
+
+    /// SET for something that is not text.
+    public fn setBytes(string key, Bytes value, int seconds = 0): Result<void> {
+        List<Bytes> words = [Bytes::of("SET"), Bytes::of(key), value];
+        if (seconds > 0) {
+            words.push(Bytes::of("EX"));
+            words.push(Bytes::of(seconds.toString()));
+        }
+        try this.send(RedisConnection::bytes(words));
+        return Ok();
+    }
+
+    /// SET with NX: stores the text only when the key does not exist, and says whether it did. With seconds it makes a
+    /// lock: the first program to set it has it until then.
+    public fn setIfMissing(string key, string value, int seconds = 0): Result<bool> {
+        List<string> words = ["SET", key, value, "NX"];
+        if (seconds > 0) {
+            words.push("EX");
+            words.push(seconds.toString());
+        }
+        RedisValue answer = try this.command(words);
+        return Ok(!answer.isNull());
+    }
+
+    // ---- objects ----
+
+    /// The JSON text under the key as a T, or null when there is none. What does not fit a T is an Err.
+    public fn getObject<T>(string key): Result<T?> {
+        string? text = try this.get(key);
+        if (text == null) return Ok(null);
+        T value = try (try Json::parse(text)).into<T>();
+        return Ok(value);
+    }
+
+    /// Stores any value as JSON, which every language reads: a class is an object of its public fields.
+    public fn setObject<T>(string key, T value, int seconds = 0): Result<void> { return this.set(key, Json::from(value).toString(), seconds); }
+
+    /// What is stored under the key, or else what make gives, stored for that many seconds:
+    ///
+    /// ```zi
+    /// List<Product> top = try redis.remember("top", 60, fn() => products.orderBy("sold DESC LIMIT 10").all());
+    /// ```
+    ///
+    /// When Redis cannot be reached, make's value is given all the same and a line goes to standard error. Something
+    /// stored that no longer fits a T, as after a change of the class, is made again. An Err of make is given back and
+    /// nothing is stored. Two tasks that ask at the same moment may both run make.
+    public fn remember<T>(string key, int seconds, fn(): Result<T> make): Result<T> {
+        match (this.get(key)) {
+            Ok(text) => {
+                T? known = Redis::fitting<T>(text);
+                if (known != null) return Ok(known);
+            }
+            Err(e) => {
+                Console::printErrorLine(e.message() + " (remember \"" + key + "\" goes on without it)");
+                return make();
+            }
+        }
+        T value = try make();
+        match (this.setObject(key, value, seconds)) {
+            Ok => {}
+            Err(e) => { Console::printErrorLine(e.message() + " (remember \"" + key + "\" could not store it)"); }
+        }
+        return Ok(value);
+    }
+
+    static fn fitting<T>(string? text): T? {
+        if (text == null) return null;
+        match (Json::parse(text)) {
+            Ok(json) => {
+                match (json.into<T>()) {
+                    Ok(value) => { return value; }
+                    Err(e) => { return null; }
+                }
+            }
+            Err(e) => { return null; }
+        }
+    }
+
+    // ---- keys ----
+
+    /// DEL: whether there was one.
+    public fn delete(string key): Result<bool> { return Ok(try this.number(["DEL", key]) > 0); }
+
+    /// EXISTS
+    public fn exists(string key): Result<bool> { return Ok(try this.number(["EXISTS", key]) > 0); }
+
+    /// EXPIRE: the key is gone after that many seconds from now. False when there is no such key.
+    public fn expire(string key, int seconds): Result<bool> { return Ok(try this.number(["EXPIRE", key, seconds.toString()]) > 0); }
+
+    /// TTL: how many seconds the key has left; -1 when it has no end and -2 when there is no such key.
+    public fn secondsLeft(string key): Result<int> { return this.number(["TTL", key]); }
+
+    /// INCRBY: adds to the number under the key, which starts at 0, and gives the new one. Tasks and programs that count
+    /// at the same time lose nothing. by may be negative.
+    public fn increment(string key, int by = 1): Result<int> { return this.number(["INCRBY", key, by.toString()]); }
+
+    // ---- lists ----
+
+    /// RPUSH: adds to the end of the list and gives its length.
+    public fn pushLast(string key, string value): Result<int> { return this.number(["RPUSH", key, value]); }
+
+    /// LPUSH: adds to the front of the list and gives its length.
+    public fn pushFirst(string key, string value): Result<int> { return this.number(["LPUSH", key, value]); }
+
+    /// LPOP: takes the first off the list, or null when it is empty.
+    public fn popFirst(string key): Result<string?> { return Ok((try this.command(["LPOP", key])).asString()); }
+
+    /// RPOP: takes the last off the list, or null when it is empty.
+    public fn popLast(string key): Result<string?> { return Ok((try this.command(["RPOP", key])).asString()); }
+
+    /// BLPOP: takes the first off the list, waiting up to that many seconds for one to come; null when none did. With
+    /// pushLast this is a queue of jobs. The wait keeps one of the connections.
+    public fn waitFirst(string key, int seconds): Result<string?> {
+        if (seconds < 1) return Err(new RedisError("ZIRO", "waitFirst needs at least one second"));
+        RedisValue answer = try this.send(RedisConnection::texts([["BLPOP", key, seconds.toString()]]), waitMillis: seconds * 1000 + 10000);
+        if (answer.isNull()) return Ok(null);
+        return Ok(answer.items().get(1).asString());
+    }
+
+    /// LRANGE: the list from one position to another, both included; -1 is the last.
+    public fn list(string key, int from = 0, int to = -1): Result<List<string>> {
+        return Ok((try this.command(["LRANGE", key, from.toString(), to.toString()])).strings());
+    }
+
+    /// LLEN
+    public fn listLength(string key): Result<int> { return this.number(["LLEN", key]); }
+
+    // ---- sets ----
+
+    /// SADD: whether it was new to the set.
+    public fn addToSet(string key, string value): Result<bool> { return Ok(try this.number(["SADD", key, value]) > 0); }
+
+    /// SREM: whether it was in the set.
+    public fn removeFromSet(string key, string value): Result<bool> { return Ok(try this.number(["SREM", key, value]) > 0); }
+
+    /// SISMEMBER
+    public fn isInSet(string key, string value): Result<bool> { return Ok(try this.number(["SISMEMBER", key, value]) > 0); }
+
+    /// SMEMBERS, in no order.
+    public fn setMembers(string key): Result<List<string>> { return Ok((try this.command(["SMEMBERS", key])).strings()); }
+
+    // ---- hashes: fields under one key ----
+
+    /// HSET
+    public fn setField(string key, string field, string value): Result<void> {
+        try this.command(["HSET", key, field, value]);
+        return Ok();
+    }
+
+    /// HGET: the field, or null when there is none.
+    public fn getField(string key, string field): Result<string?> { return Ok((try this.command(["HGET", key, field])).asString()); }
+
+    /// HDEL: whether there was one.
+    public fn deleteField(string key, string field): Result<bool> { return Ok(try this.number(["HDEL", key, field]) > 0); }
+
+    /// HINCRBY: adds to the number in the field and gives the new one.
+    public fn incrementField(string key, string field, int by = 1): Result<int> { return this.number(["HINCRBY", key, field, by.toString()]); }
+
+    /// HGETALL: every field; empty when there is no such key.
+    public fn fields(string key): Result<Map<string, string>> {
+        List<string> parts = (try this.command(["HGETALL", key])).strings();
+        Map<string, string> out = new Map<string, string>();
+        foreach (0..parts.length() / 2 as i) out.set(parts.get(i * 2), parts.get(i * 2 + 1));
+        return Ok(out);
+    }
+
+    // ---- messages between programs ----
+
+    /// PUBLISH: sends a text to every program that subscribed to the channel, and gives how many got it. It is not
+    /// kept for the ones that come later.
+    public fn publish(string channel, string message): Result<int> { return this.number(["PUBLISH", channel, message]); }
+
+    /// SUBSCRIBE: listens to channels, on a connection of its own.
+    ///
+    /// ```zi
+    /// using (Subscription s = try redis.subscribe(["orders"])) {
+    ///     while (true) {
+    ///         RedisMessage m = try s.next();
+    ///         Console::printLine(m.channel + ": " + m.text);
+    ///     }
+    /// }
+    /// ```
+    public fn subscribe(List<string> channels): Result<Subscription> { return Subscription::start(this.config, channels); }
+
+    // ---- limits ----
+
+    /// Counts one request of a client and gives the seconds it must wait, 0 when it may go on: count requests in that
+    /// many seconds, coming back one at a time. It is what RateLimit in the package web takes, for servers that
+    /// count together:
+    ///
+    /// ```zi
+    /// app.use(RateLimit::perMinute(300).countedBy(redis.limit).middleware());
+    /// ```
+    ///
+    /// The count is a small script that runs inside Redis, under the key limit:count:seconds:client.
+    public fn limit(string client, int count, int seconds): Result<int> {
+        string key = "limit:${count}:${seconds}:${client}";
+        int period = seconds * 1000000;
+        return this.number(["EVAL", Redis::limitScript(), "1", key, (period / count).toString(), period.toString()]);
+    }
+
+    // The key holds the moment, in microseconds, when the client's whole count is free again.
+    static fn limitScript(): string {
+        return """
+            local t = redis.call('TIME')
+            local now = t[1] * 1000000 + t[2]
+            local each, period = tonumber(ARGV[1]), tonumber(ARGV[2])
+            local free = tonumber(redis.call('GET', KEYS[1]) or now)
+            if free < now then free = now end
+            local wait = free + each - now - period
+            if wait > 0 then return math.ceil(wait / 1000000) end
+            redis.call('SET', KEYS[1], string.format('%.0f', free + each), 'PX', math.ceil((free + each - now) / 1000) + 1)
+            return 0
+            """;
+    }
+}

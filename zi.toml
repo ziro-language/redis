@@ -1,0 +1,9 @@
+[package]
+name = "redis"
+version = "0.1.0"
+
+[compiler]
+requires = "0.8.0"
+
+[permissions]
+network = "connects to your Redis server"

@@ -1,0 +1,236 @@
+import Redis;
+import RedisConfig;
+import RedisError;
+import RedisMessage;
+import RedisSessions;
+import RedisValue;
+import Subscription;
+import Std.Http.SessionRecord;
+import Std.Process.Process;
+import Std.Tasks.Tasks;
+import Std.Test.{assert, assertEquals, fail};
+import Std.Time.DateTime;
+
+// Most of these need a server: REDIS_URL names it. Without it they pass without doing anything.
+
+class Product { public int id = 0; public string name = ""; public decimal price = 0; public List<string> tags = []; }
+class Newer { public int id = 0; public string title = ""; }
+
+// Every key a test uses starts with zi_test: and is deleted before and after.
+fn withRedis(fn(Redis): Result<void> body): Result<void> {
+    string? url = Process::env("REDIS_URL");
+    if (url == null) return Ok();
+    Redis redis = try Redis::open(url, maxConnections: 4);
+    try clear(redis);
+    Result<void> done = body(redis);
+    try clear(redis);
+    return done;
+}
+
+fn clear(Redis redis): Result<void> {
+    foreach (["zi_test:*", "limit:2:1:zi_test*"] as pattern) {
+        foreach ((try redis.command(["KEYS", pattern])).strings() as key) try redis.delete(key);
+    }
+    return Ok();
+}
+
+@Test
+fn urlsAreRead(): Result<void> {
+    RedisConfig a = try RedisConfig::parse("redis://localhost");
+    assertEquals("localhost 6379 0 false", "${a.host} ${a.port} ${a.database} ${a.tls}");
+    RedisConfig b = try RedisConfig::parse("rediss://app:p%40ss%2F1@db.example.test:6380/3?x=1");
+    assertEquals("db.example.test 6380 3 app p@ss/1 true", "${b.host} ${b.port} ${b.database} ${b.user} ${b.password} ${b.tls}");
+    assertEquals("secret", (try RedisConfig::parse("redis://:secret@h")).password);
+    foreach (["localhost:6379", "redis://", "redis://h:x", "redis://h/one"] as wrong) {
+        match (RedisConfig::parse(wrong)) { Ok(c) => { fail("read " + wrong); } Err(e) => {} }
+    }
+    return Ok();
+}
+
+@Test
+fn aServerThatIsAwayIsAnError(): void {
+    match (Redis::open("redis://127.0.0.1:1")) {
+        Ok(r) => { fail("connected"); }
+        Err(e) => { assertEquals("redis: cannot connect to 127.0.0.1:1: the connection was refused", e.message()); }
+    }
+}
+
+@Test
+fn textsAndNumbers(): Result<void> {
+    return withRedis(fn(redis) {
+        assert(try redis.get("zi_test:a") == null);
+        string text = "line one\r\nnaïve 日本 $5";
+        try redis.set("zi_test:a", text);
+        assertEquals(text, try redis.get("zi_test:a") ?? "");
+        try redis.set("zi_test:empty", "");
+        assertEquals("", try redis.get("zi_test:empty") ?? "none");
+        Bytes raw = new Bytes(200000);
+        raw.set(7, 255);
+        try redis.setBytes("zi_test:raw", raw);
+        Bytes? back = try redis.getBytes("zi_test:raw");
+        assert(back != null && back.length() == 200000 && back.get(7) == 255);
+        assert(try redis.exists("zi_test:a"));
+        assertEquals(-1, try redis.secondsLeft("zi_test:a"));
+        assert(try redis.expire("zi_test:a", 100));
+        int left = try redis.secondsLeft("zi_test:a");
+        assert(left > 90 && left <= 100);
+        assert(try redis.delete("zi_test:a"));
+        assert(!(try redis.delete("zi_test:a")));
+        assertEquals(-2, try redis.secondsLeft("zi_test:a"));
+        assertEquals(1, try redis.increment("zi_test:n"));
+        assertEquals(-4, try redis.increment("zi_test:n", by: -5));
+        assert(try redis.setIfMissing("zi_test:lock", "me", seconds: 10));
+        assert(!(try redis.setIfMissing("zi_test:lock", "you", seconds: 10)));
+        try redis.set("zi_test:short", "x", seconds: 1);
+        Tasks::sleep(1100);
+        assert(try redis.get("zi_test:short") == null);
+        match (redis.increment("zi_test:lock")) {
+            Ok(n) => { fail("added to a text"); }
+            Err(e) => { assert(e is RedisError && e.code == "ERR"); }
+        }
+        return Ok();
+    });
+}
+
+@Test
+fn objectsAndRemember(): Result<void> {
+    return withRedis(fn(redis) {
+        Product p = new Product();
+        p.tags.push("new");
+        try redis.setObject("zi_test:p", p);
+        assertEquals("{\"id\":0,\"name\":\"\",\"price\":\"0\",\"tags\":[\"new\"]}", try redis.get("zi_test:p") ?? "");
+        Product? back = try redis.getObject<Product>("zi_test:p");
+        assert(back != null && back.tags.get(0) == "new");
+        assert(try redis.getObject<Product>("zi_test:none") == null);
+
+        List<int> calls = [];
+        foreach (0..3 as i) {
+            List<Product> list = try redis.remember("zi_test:list", 60, fn(): Result<List<Product>> { calls.push(1); return Ok([p, p]); });
+            assertEquals(2, list.length());
+        }
+        assertEquals(1, calls.length());
+        // A class that changed is made again rather than failing.
+        try redis.setObject("zi_test:old", p);
+        Newer made = try redis.remember("zi_test:old", 60, fn(): Result<Newer> => Ok(new Newer()));
+        assertEquals("{\"id\":0,\"title\":\"\"}", try redis.get("zi_test:old") ?? "");
+        return Ok();
+    });
+}
+
+@Test
+fn listsSetsAndHashes(): Result<void> {
+    return withRedis(fn(redis) {
+        assertEquals(1, try redis.pushLast("zi_test:l", "b"));
+        assertEquals(2, try redis.pushLast("zi_test:l", "c"));
+        assertEquals(3, try redis.pushFirst("zi_test:l", "a"));
+        assertEquals("a b c", String::join(try redis.list("zi_test:l"), " "));
+        assertEquals("a b", String::join(try redis.list("zi_test:l", 0, 1), " "));
+        assertEquals("a", try redis.popFirst("zi_test:l") ?? "");
+        assertEquals("c", try redis.popLast("zi_test:l") ?? "");
+        assertEquals(1, try redis.listLength("zi_test:l"));
+        assertEquals("b", try redis.waitFirst("zi_test:l", 1) ?? "");
+        assert(try redis.waitFirst("zi_test:l", 1) == null);
+
+        assert(try redis.addToSet("zi_test:s", "x"));
+        assert(!(try redis.addToSet("zi_test:s", "x")));
+        assert(try redis.isInSet("zi_test:s", "x"));
+        assertEquals("x", String::join(try redis.setMembers("zi_test:s"), " "));
+        assert(try redis.removeFromSet("zi_test:s", "x"));
+
+        try redis.setField("zi_test:h", "name", "Ada");
+        assertEquals(3, try redis.incrementField("zi_test:h", "visits", by: 3));
+        assertEquals("Ada", try redis.getField("zi_test:h", "name") ?? "");
+        Map<string, string> all = try redis.fields("zi_test:h");
+        assertEquals("3", all.get("visits") ?? "");
+        assert(try redis.deleteField("zi_test:h", "name"));
+        assertEquals(0, (try redis.fields("zi_test:none")).length());
+
+        List<RedisValue> answers = try redis.commands([["SET", "zi_test:m", "1"], ["LPUSH", "zi_test:m", "x"], ["INCR", "zi_test:m"]]);
+        assertEquals("OK", answers.get(0).asString() ?? "");
+        RedisError? refused = answers.get(1).asError();
+        assert(refused != null && refused.code == "WRONGTYPE");
+        assertEquals(2, answers.get(2).asInt() ?? 0);
+        return Ok();
+    });
+}
+
+fn add(Redis redis): Result<int> {
+    var int last = 0;
+    foreach (0..50 as i) last = try redis.increment("zi_test:many");
+    return Ok(last);
+}
+
+fn listen(Subscription s): Result<string> {
+    RedisMessage a = try s.next();
+    RedisMessage b = try s.next();
+    return Ok(a.channel + "=" + a.text + " " + b.channel + "=" + b.text);
+}
+
+@Test
+fn manyTasksShareIt(): Result<void> {
+    return withRedis(fn(redis) {
+        List<Task<int>> tasks = [];
+        foreach (0..20 as i) tasks.push(spawn add(redis));
+        foreach (tasks as t) { int n = try t.wait(); }
+        assertEquals("1000", try redis.get("zi_test:many") ?? "");
+        return Ok();
+    });
+}
+
+@Test
+fn messagesArrive(): Result<void> {
+    return withRedis(fn(redis) {
+        using (Subscription s = try redis.subscribe(["zi_test:one", "zi_test:two"])) {
+            assertEquals(1, try redis.publish("zi_test:one", "hello"));
+            assertEquals(1, try redis.publish("zi_test:two", "again"));
+            assertEquals("zi_test:one=hello zi_test:two=again", try listen(s));
+        }
+        return Ok();
+    });
+}
+
+@Test
+fn aBrokenConnectionIsReplaced(): Result<void> {
+    return withRedis(fn(redis) {
+        try redis.set("zi_test:k", "v");
+        // The server closes every other normal connection; those in the pool find out on their next use.
+        try redis.command(["CLIENT", "KILL", "TYPE", "normal", "SKIPME", "no"]);
+        var int failed = 0;
+        foreach (0..12 as i) { match (redis.get("zi_test:k")) { Ok(v) => {} Err(e) => { failed++; } } }
+        assert(failed <= 4);
+        assertEquals("v", try redis.get("zi_test:k") ?? "");
+        return Ok();
+    });
+}
+
+@Test
+fn limitsCount(): Result<void> {
+    return withRedis(fn(redis) {
+        assertEquals(0, try redis.limit("zi_test", 2, 1));
+        assertEquals(0, try redis.limit("zi_test", 2, 1));
+        assertEquals(1, try redis.limit("zi_test", 2, 1));
+        Tasks::sleep(550);
+        assertEquals(0, try redis.limit("zi_test", 2, 1));
+        assertEquals(1, try redis.limit("zi_test", 2, 1));
+        return Ok();
+    });
+}
+
+@Test
+fn sessionsAreKept(): Result<void> {
+    return withRedis(fn(redis) {
+        RedisSessions store = new RedisSessions(redis, prefix: "zi_test:");
+        int soon = DateTime::utcNow().timestamp() + 100;
+        try store.write("k1", new SessionRecord(Bytes::of("one"), "ada", soon));
+        try store.write("k2", new SessionRecord(Bytes::of("two"), "ada", soon));
+        try store.write("k3", new SessionRecord(Bytes::of("three"), "", soon));
+        SessionRecord? r = try store.read("k1");
+        assert(r != null && r.data.length() == 3 && r.owner == "ada" && r.expires == soon);
+        try store.delete("k1");
+        assert(try store.read("k1") == null);
+        try store.deleteOwner("ada");
+        assert(try store.read("k2") == null);
+        assert(try store.read("k3") != null);
+        return Ok();
+    });
+}

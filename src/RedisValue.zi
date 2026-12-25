@@ -1,0 +1,78 @@
+/// One answer of the server: nothing, a number, a text, a refusal, or a list of answers.
+public class RedisValue {
+    public RedisKind kind;
+    int number;
+    // null where the kind has none, which saves two objects for every number and text.
+    Bytes? data;
+    List<RedisValue>? parts;
+
+    constructor(this.kind, this.number, this.data, this.parts);
+
+    internal static fn nullValue(): RedisValue { return new RedisValue(RedisKind::NULL, 0, null, null); }
+    internal static fn int(int n): RedisValue { return new RedisValue(RedisKind::INT, n, null, null); }
+    internal static fn text(Bytes data): RedisValue { return new RedisValue(RedisKind::TEXT, 0, data, null); }
+    internal static fn error(Bytes data): RedisValue { return new RedisValue(RedisKind::ERROR, 0, data, null); }
+    internal static fn list(List<RedisValue> list): RedisValue { return new RedisValue(RedisKind::LIST, 0, null, list); }
+
+    public fn isNull(): bool { return this.kind == RedisKind::NULL; }
+
+    /// The number, also when the server sent it as text ("42"); null for anything else.
+    public fn asInt(): int? {
+        if (this.kind == RedisKind::INT) return this.number;
+        if (this.kind != RedisKind::TEXT) return null;
+        match (Int::parse(this.toString())) {
+            Ok(n) => { return n; }
+            Err(e) => { return null; }
+        }
+    }
+
+    /// The text, or null when the answer is nothing, a list, or bytes that are not UTF-8.
+    public fn asString(): string? {
+        if (this.kind == RedisKind::INT) return this.number.toString();
+        if (this.kind != RedisKind::TEXT) return null;
+        match ((this.data ?? new Bytes(0)).toString()) {
+            Ok(t) => { return t; }
+            Err(e) => { return null; }
+        }
+    }
+
+    public fn asBytes(): Bytes? {
+        if (this.kind != RedisKind::TEXT) return null;
+        return this.data;
+    }
+
+    /// The answers in a list; empty for anything else.
+    public fn items(): List<RedisValue> { return this.parts ?? []; }
+
+    /// The texts in a list, as asString gives them; what has none is left out.
+    public fn strings(): List<string> {
+        List<string> out = [];
+        foreach (this.items() as v) {
+            string? text = v.asString();
+            if (text != null) out.push(text);
+        }
+        return out;
+    }
+
+    /// The refusal as an error, or null when it is none.
+    public fn asError(): RedisError? {
+        if (this.kind != RedisKind::ERROR) return null;
+        string text = RedisValue::textOf(this.data ?? new Bytes(0));
+        return new RedisError(text.split(" ").get(0), text);
+    }
+
+    /// For messages.
+    public fn toString(): string {
+        if (this.kind == RedisKind::NULL) return "null";
+        if (this.kind == RedisKind::INT) return this.number.toString();
+        if (this.kind == RedisKind::LIST) return "[" + String::join(this.items().map(fn(v) => v.toString()), ", ") + "]";
+        return RedisValue::textOf(this.data ?? new Bytes(0));
+    }
+
+    static fn textOf(Bytes data): string {
+        match (data.toString()) {
+            Ok(t) => { return t; }
+            Err(e) => { return "(" + data.length().toString() + " bytes)"; }
+        }
+    }
+}

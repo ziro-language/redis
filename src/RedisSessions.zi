@@ -1,0 +1,56 @@
+import Std.Encoding.Base64;
+import Std.Http.{SessionRecord, SessionStore};
+import Std.Time.DateTime;
+
+/// Keeps the sessions of Std.Http in Redis, so that several servers share their logins and a restart loses none:
+/// Sessions sessions = Sessions::stored(new RedisSessions(redis)).
+///
+/// A session is under session:key until it expires, and sessions:owner lists the keys of one owner, for endAllFor.
+public class RedisSessions implements SessionStore {
+    Redis redis;
+    string prefix;
+
+    /// Give each app that shares a server a prefix of its own.
+    public constructor(this.redis, this.prefix = "");
+
+    fn keyOf(string key): string { return this.prefix + "session:" + key; }
+    fn listOf(string owner): string { return this.prefix + "sessions:" + owner; }
+
+    public fn read(string key): Result<SessionRecord?, Error> {
+        List<RedisValue> parts = (try this.redis.command(["HMGET", this.keyOf(key), "data", "owner", "expires"])).items();
+        string? data = parts.get(0).asString();
+        int? expires = parts.get(2).asInt();
+        if (data == null || expires == null) return Ok(null);
+        return Ok(new SessionRecord(try Base64::decode(data), parts.get(1).asString() ?? "", expires));
+    }
+
+    public fn write(string key, SessionRecord record): Result<void, Error> {
+        int left = record.expires - DateTime::utcNow().timestamp();
+        if (left <= 0) return this.delete(key);
+        List<List<string>> all = [
+            ["HSET", this.keyOf(key), "data", Base64::encode(record.data), "owner", record.owner, "expires", record.expires.toString()],
+            ["EXPIRE", this.keyOf(key), left.toString()]];
+        if (record.owner != "") {
+            all.push(["SADD", this.listOf(record.owner), key]);
+            all.push(["EXPIRE", this.listOf(record.owner), left.toString()]);
+        }
+        foreach (try this.redis.commands(all) as answer) {
+            RedisError? refused = answer.asError();
+            if (refused != null) return Err(refused);
+        }
+        return Ok();
+    }
+
+    public fn delete(string key): Result<void, Error> {
+        try this.redis.delete(this.keyOf(key));
+        return Ok();
+    }
+
+    public fn deleteOwner(string owner): Result<void, Error> {
+        List<List<string>> all = [];
+        foreach (try this.redis.setMembers(this.listOf(owner)) as key) all.push(["DEL", this.keyOf(key)]);
+        all.push(["DEL", this.listOf(owner)]);
+        try this.redis.commands(all);
+        return Ok();
+    }
+}

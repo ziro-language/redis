@@ -1,0 +1,15 @@
+/// What a Redis call reports: the server's own words when it refused something, or what broke in the connection.
+public class RedisError implements Error {
+    /// The first word of the server's answer (WRONGTYPE, NOAUTH), or "" when the connection failed.
+    public string code;
+    public string detail;
+
+    public constructor(this.code, this.detail);
+
+    /// The connection broke, timed out or could not be made: the server refused nothing.
+    public static fn connection(string detail): RedisError { return new RedisError("", detail); }
+
+    public fn isConnectionError(): bool { return this.code == ""; }
+
+    public fn message(): string { return "redis: " + this.detail; }
+}

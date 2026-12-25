@@ -1,0 +1,42 @@
+/// Channels a program listens to, from Redis.subscribe. One task reads it. Close it, or make it in a using.
+public class Subscription implements Disposable {
+    RedisConnection connection;
+
+    constructor(this.connection);
+
+    internal static fn start(RedisConfig config, List<string> channels): Result<Subscription> {
+        if (channels.length() == 0) return Err(new RedisError("ZIRO", "subscribe needs a channel"));
+        RedisConnection c = try RedisConnection::connect(config);
+        List<string> words = ["SUBSCRIBE"];
+        foreach (channels as name) words.push(name);
+        Subscription s = new Subscription(c);
+        try c.send(RedisConnection::texts([words]));
+        // One answer for each channel, before any message.
+        foreach (channels as name) {
+            RedisValue answer = try c.read();
+            RedisError? refused = answer.asError();
+            if (refused != null) {
+                c.close();
+                return Err(refused);
+            }
+        }
+        // Silence on a channel is no failure.
+        c.setTimeout(0);
+        return Ok(s);
+    }
+
+    /// The next message, waiting for it however long it takes. An Err when the connection ends: subscribe again then,
+    /// knowing that what was published in between is lost.
+    public fn next(): Result<RedisMessage> {
+        while (true) {
+            RedisValue got = try this.connection.read();
+            List<RedisValue> parts = got.items();
+            if (parts.length() == 3 && parts.get(0).asString() == "message") {
+                return Ok(new RedisMessage(parts.get(1).asString() ?? "", parts.get(2).asString() ?? ""));
+            }
+        }
+    }
+
+    public fn close(): void { this.connection.close(); }
+    public fn dispose(): void { this.close(); }
+}

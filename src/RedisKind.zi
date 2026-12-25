@@ -1,0 +1,1 @@
+public enum RedisKind: int { NULL, INT, TEXT, ERROR, LIST }
