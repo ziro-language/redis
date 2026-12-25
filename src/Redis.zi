@@ -1,4 +1,5 @@
 import Std.Json.Json;
+import Std.Log.Log;
 import Std.Tasks.{Borrowed, Channel, Pool, Tasks};
 import Std.Time.Clock;
 
@@ -155,7 +156,7 @@ public class Redis {
     /// List<Product> top = try redis.remember("top", 60, fn() => products.orderBy("sold DESC LIMIT 10").all());
     /// ```
     ///
-    /// When Redis cannot be reached, make's value is given all the same and a line goes to standard error. Something
+    /// When Redis cannot be reached, make's value is given all the same and a line goes to the log. Something
     /// stored that no longer fits a T, as after a change of the class, is made again. An Err of make is given back and
     /// nothing is stored. Two tasks that ask at the same moment may both run make.
     public fn remember<T>(string key, int seconds, fn(): Result<T> make): Result<T> {
@@ -165,14 +166,14 @@ public class Redis {
                 if (known != null) return Ok(known);
             }
             Err(e) => {
-                Console::printErrorLine(e.message() + " (remember \"" + key + "\" goes on without it)");
+                Log::warn("remember goes on without Redis", ["key": key, "error": e.message()]);
                 return make();
             }
         }
         T value = try make();
         match (this.setObject(key, value, seconds)) {
             Ok => {}
-            Err(e) => { Console::printErrorLine(e.message() + " (remember \"" + key + "\" could not store it)"); }
+            Err(e) => { Log::warn("remember could not store a value", ["key": key, "error": e.message()]); }
         }
         return Ok(value);
     }
@@ -303,7 +304,7 @@ public class Redis {
     /// ```
     ///
     /// What the function it gives sends (PUBLISH) comes into incoming on every server, this one included (SUBSCRIBE, on a
-    /// connection of its own). When that connection breaks, it says so on standard error and tries again until it is
+    /// connection of its own). When that connection breaks, it says so in the log and tries again until it is
     /// back; what was sent meanwhile is lost.
     public fn relay(string channel, Channel<string> incoming): fn(string): Result<void> {
         Job listening = spawn Redis::listen(this.config, channel, incoming);
@@ -319,15 +320,15 @@ public class Redis {
         while (true) {
             match (Subscription::start(config, [channel])) {
                 Ok(s) => {
-                    if (lost) Console::printErrorLine("redis: the relay '" + channel + "' is back");
+                    if (lost) Log::info("the relay is back", ["channel": channel]);
                     lost = false;
                     pause = 100;
                     match (Redis::pass(s, incoming)) {
                         Ok => { return; }
-                        Err(e) => { Console::printErrorLine("redis: the relay '" + channel + "' lost its connection: " + e.message()); }
+                        Err(e) => { Log::warn("the relay lost its connection", ["channel": channel, "error": e.message()]); }
                     }
                 }
-                Err(e) => { if (!lost) Console::printErrorLine("redis: the relay '" + channel + "' cannot connect: " + e.message()); }
+                Err(e) => { if (!lost) Log::warn("the relay cannot connect", ["channel": channel, "error": e.message()]); }
             }
             lost = true;
             if (!Tasks::sleep(pause)) return;

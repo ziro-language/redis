@@ -29,7 +29,7 @@ The URL is `redis://user:password@host:port/database`; `rediss://` uses TLS. Mak
 List<Product> top = try redis.remember("top", 60, fn() => products.orderBy("sold DESC LIMIT 10").all());
 ```
 
-`remember` gives what is stored under the key, or runs the function, stores its result for 60 seconds and gives that. When Redis cannot be reached it runs the function and writes a line to standard error, so a page gets slower and still works.
+`remember` gives what is stored under the key, or runs the function, stores its result for 60 seconds and gives that. When Redis cannot be reached it runs the function and writes a line to the log, so a page gets slower and still works.
 
 Any value can be stored: `redis.setObject("user:5", user, seconds: 60)` and `redis.getObject<User>("user:5")`. It is written as JSON; a class is an object of its public fields.
 
