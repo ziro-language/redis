@@ -7,7 +7,7 @@ import RedisValue;
 import Subscription;
 import Std.Http.SessionRecord;
 import Std.Process.Process;
-import Std.Tasks.Tasks;
+import Std.Tasks.{Channel, Tasks};
 import Std.Test.{assert, assertEquals, fail};
 import Std.Time.DateTime;
 
@@ -185,6 +185,25 @@ fn messagesArrive(): Result<void> {
             assertEquals(1, try redis.publish("zi_test:two", "again"));
             assertEquals("zi_test:one=hello zi_test:two=again", try listen(s));
         }
+        return Ok();
+    });
+}
+
+@Test
+fn aRelayReachesEveryServerAndComesBack(): Result<void> {
+    return withRedis(fn(redis) {
+        Channel<string> one = new Channel<string>(10);
+        Channel<string> two = new Channel<string>(10);
+        fn(string): Result<void> send = redis.relay("zi_test:rooms", one);
+        fn(string): Result<void> other = redis.relay("zi_test:rooms", two);
+        Tasks::sleep(100);
+        try send("a");
+        try other("b");
+        assertEquals("a b a b", "${one.receive() ?? "?"} ${one.receive() ?? "?"} ${two.receive() ?? "?"} ${two.receive() ?? "?"}");
+        try redis.command(["CLIENT", "KILL", "TYPE", "pubsub"]);
+        Tasks::sleep(400);
+        try send("c");
+        assertEquals("c c", "${one.receive() ?? "?"} ${two.receive() ?? "?"}");
         return Ok();
     });
 }

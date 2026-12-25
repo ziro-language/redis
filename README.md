@@ -76,11 +76,12 @@ using (Subscription s = try redis.subscribe(["orders"])) {
 
 ## With `web` and `Std.Http`
 
-Several servers behind one address can share their logins and their limits:
+Several servers behind one address can share their logins, their limits and their WebSocket rooms:
 
 ```zi
 Sessions sessions = Sessions::stored(new RedisSessions(redis));
 app.use(RateLimit::perMinute(300).countedBy(redis.limit).middleware());
+Rooms rooms = new Rooms().sharedBy(redis.relay);
 ```
 
 ## Errors

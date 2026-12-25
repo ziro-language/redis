@@ -20,15 +20,27 @@ public class Subscription implements Disposable {
                 return Err(refused);
             }
         }
-        // Silence on a channel is no failure.
-        c.setTimeout(0);
+        c.setTimeout(30000);
         return Ok(s);
     }
 
     /// The next message, waiting for it however long it takes. An Err when the connection ends: subscribe again then,
     /// knowing that what was published in between is lost.
     public fn next(): Result<RedisMessage> {
+        var bool asked = false;
         while (true) {
+            // Silence on a channel is no failure, but a server that is gone is silent too: after 30 seconds it is asked,
+            // and answers.
+            if (!(try this.connection.waitForAnswer())) {
+                if (asked) {
+                    this.close();
+                    return Err(RedisError::connection("the server does not answer"));
+                }
+                asked = true;
+                try this.connection.send(RedisConnection::texts([["PING"]]));
+                continue;
+            }
+            asked = false;
             RedisValue got = try this.connection.read();
             List<RedisValue> parts = got.items();
             if (parts.length() == 3 && parts.get(0).asString() == "message") {

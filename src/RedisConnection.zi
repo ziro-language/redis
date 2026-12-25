@@ -1,5 +1,5 @@
 import Std.Io.ByteBuffer;
-import Std.Net.{ByteStream, NetError, TcpStream};
+import Std.Net.{ByteStream, NetError, NetErrorKind, TcpStream};
 import Std.Time.Clock;
 import Std.Tls.{TlsConfig, TlsStream};
 
@@ -153,6 +153,23 @@ class RedisConnection {
                 return Ok();
             }
             Err(e) => { return Err(this.broken("reading failed: " + e.message())); }
+        }
+    }
+
+    // Whether an answer begins within the time: false when nothing came, and the connection is as good as before.
+    public fn waitForAnswer(): Result<bool, RedisError> {
+        if (this.position < this.filled) return Ok(true);
+        match (this.stream.read(this.buffer, 0, this.buffer.length())) {
+            Ok(n) => {
+                if (n == 0) return Err(this.broken("the server closed the connection"));
+                this.filled = n;
+                this.position = 0;
+                return Ok(true);
+            }
+            Err(e) => {
+                if (e.kind == NetErrorKind::TIMED_OUT) return Ok(false);
+                return Err(this.broken("reading failed: " + e.message()));
+            }
         }
     }
 

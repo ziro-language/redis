@@ -1,5 +1,5 @@
 import Std.Json.Json;
-import Std.Tasks.{Borrowed, Pool};
+import Std.Tasks.{Borrowed, Channel, Pool, Tasks};
 import Std.Time.Clock;
 
 /// A Redis server, or anything that speaks its protocol. Make one and share it: it keeps a few connections that any
@@ -295,6 +295,58 @@ public class Redis {
     /// }
     /// ```
     public fn subscribe(List<string> channels): Result<Subscription> { return Subscription::start(this.config, channels); }
+
+    /// Joins the rooms of several servers; it is what Rooms in the package web takes:
+    ///
+    /// ```zi
+    /// Rooms rooms = new Rooms().sharedBy(redis.relay);
+    /// ```
+    ///
+    /// What the function it gives sends (PUBLISH) comes into incoming on every server, this one included (SUBSCRIBE, on a
+    /// connection of its own). When that connection breaks, it says so on standard error and tries again until it is
+    /// back; what was sent meanwhile is lost.
+    public fn relay(string channel, Channel<string> incoming): fn(string): Result<void> {
+        Job listening = spawn Redis::listen(this.config, channel, incoming);
+        return fn(string message) {
+            int heard = try this.publish(channel, message);
+            return Ok();
+        };
+    }
+
+    static fn listen(RedisConfig config, string channel, Channel<string> incoming): void {
+        var int pause = 100;
+        var bool lost = false;
+        while (true) {
+            match (Subscription::start(config, [channel])) {
+                Ok(s) => {
+                    if (lost) Console::printErrorLine("redis: the relay '" + channel + "' is back");
+                    lost = false;
+                    pause = 100;
+                    match (Redis::pass(s, incoming)) {
+                        Ok => { return; }
+                        Err(e) => { Console::printErrorLine("redis: the relay '" + channel + "' lost its connection: " + e.message()); }
+                    }
+                }
+                Err(e) => { if (!lost) Console::printErrorLine("redis: the relay '" + channel + "' cannot connect: " + e.message()); }
+            }
+            lost = true;
+            if (!Tasks::sleep(pause)) return;
+            pause = Int::min(pause * 2, 5000);
+        }
+    }
+
+    // Ok when nobody reads incoming any more.
+    static fn pass(Subscription s, Channel<string> incoming): Result<void> {
+        using (Subscription open = s) {
+            while (true) {
+                RedisMessage m = try open.next();
+                match (incoming.send(m.text)) {
+                    Ok => {}
+                    Err(ignored) => { return Ok(); }
+                }
+            }
+        }
+    }
 
     // ---- limits ----
 
