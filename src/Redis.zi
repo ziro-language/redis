@@ -229,7 +229,9 @@ public class Redis {
         if (seconds < 1) return Err(new RedisError("ZIRO", "waitFirst needs at least one second"));
         RedisValue answer = try this.send(RedisConnection::texts([["BLPOP", key, seconds.toString()]]), waitMillis: seconds * 1000 + 10000);
         if (answer.isNull()) return Ok(null);
-        return Ok(answer.items().get(1).asString());
+        List<RedisValue> pair = answer.items();
+        if (pair.length() != 2) return Err(new RedisError("ZIRO", "BLPOP was answered with something else"));
+        return Ok(pair.get(1).asString());
     }
 
     /// LRANGE: the list from one position to another, both included; -1 is the last.

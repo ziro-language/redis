@@ -101,7 +101,8 @@ class RedisConnection {
         out.pushText("\r\n");
     }
 
-    public fn read(): Result<RedisValue, RedisError> {
+    // depth counts the lists around this answer: each is one call deeper, and the stack has an end.
+    public fn read(int depth = 0): Result<RedisValue, RedisError> {
         int sign = try this.byte();
         // +OK and -ERR text, up to the end of the line.
         if (sign == 43 || sign == 45) {
@@ -114,15 +115,18 @@ class RedisConnection {
         if (sign == 58) return Ok(RedisValue::int(number));
         if (sign == 36) {
             if (number < 0) return Ok(RedisValue::nullValue());
+            // Redis's own most for one text, and it is set aside before it arrives.
+            if (number > 536870912) return Err(this.broken("the server announced a text over 512 MB"));
             Bytes data = try this.take(number);
             try this.take(2);
             return Ok(RedisValue::text(data));
         }
         if (sign == 42) {
             if (number < 0) return Ok(RedisValue::nullValue());
+            if (depth >= 32) return Err(this.broken("the server sent lists nested over 32 deep"));
             List<RedisValue> list = [];
             foreach (0..number as i) {
-                RedisValue item = try this.read();
+                RedisValue item = try this.read(depth + 1);
                 list.push(item);
             }
             return Ok(RedisValue::list(list));
@@ -215,6 +219,7 @@ class RedisConnection {
         while (true) {
             int b = try this.byte();
             if (b == 13) break;
+            if (out.length() >= 1048576) return Err(this.broken("the server sent a line over 1 MB"));
             out.push(b as uint8);
         }
         try this.byte();

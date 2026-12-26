@@ -18,6 +18,7 @@ public class RedisSessions implements SessionStore {
 
     public fn read(string key): Result<SessionRecord?, Error> {
         List<RedisValue> parts = (try this.redis.command(["HMGET", this.keyOf(key), "data", "owner", "expires"])).items();
+        if (parts.length() != 3) return Err(new RedisError("ZIRO", "HMGET was answered with something else"));
         string? data = parts.get(0).asString();
         int? expires = parts.get(2).asInt();
         if (data == null || expires == null) return Ok(null);

@@ -1,0 +1,88 @@
+import Redis;
+import RedisSessions;
+import Std.Http.SessionRecord;
+import Std.Io.ByteBuffer;
+import Std.Net.{NetError, TcpListener, TcpStream};
+import Std.Test.{assertEquals, fail};
+
+// What the client does with a server that answers wrongly. No Redis server is needed: these tests are the server.
+
+// Answers the PING of open, then the next command with reply.
+fn serve(TcpListener l, string reply): Result<void, NetError> {
+    TcpStream s = try l.accept();
+    Bytes b = new Bytes(4096);
+    try s.read(b, 0, 4096);
+    try s.writeText("+PONG\r\n");
+    try s.read(b, 0, 4096);
+    try s.writeText(reply);
+    s.close();
+    return Ok();
+}
+
+fn stub(TcpListener l, string reply): void {
+    match (serve(l, reply)) { Ok => {}, Err(e) => {}, };
+}
+
+// What the client says about reply to a command.
+fn answered(int port, string reply, fn(Redis): Result<string> ask): Result<string> {
+    TcpListener l = try TcpListener::bind("127.0.0.1", port);
+    Job server = spawn stub(l, reply);
+    Redis redis = try Redis::open("redis://127.0.0.1:${port}", maxConnections: 1);
+    var string said = "";
+    match (ask(redis)) {
+        Ok(text) => { said = text; }
+        Err(e) => { said = e.message(); }
+    }
+    server.cancel();
+    l.close();
+    return Ok(said);
+}
+
+fn get(Redis redis): Result<string> {
+    string? value = try redis.get("k");
+    return Ok(value ?? "nothing");
+}
+
+@Test
+fn aTextTooLargeIsRefused(): Result<void> {
+    assertEquals("redis: the server announced a text over 512 MB", try answered(27311, "\$999999999999999\r\n", get));
+    return Ok();
+}
+
+@Test
+fn listsTooDeepAreRefused(): Result<void> {
+    var string deep = "*1\r\n";
+    foreach (0..16 as i) deep = deep + deep;
+    assertEquals("redis: the server sent lists nested over 32 deep", try answered(27312, deep, get));
+    return Ok();
+}
+
+@Test
+fn aLineWithoutEndIsRefused(): Result<void> {
+    var string long = "a";
+    foreach (0..21 as i) long = long + long;
+    assertEquals("redis: the server sent a line over 1 MB", try answered(27313, "+" + long, get));
+    return Ok();
+}
+
+@Test
+fn aShortAnswerToBlpopIsAnError(): Result<void> {
+    string said = try answered(27314, "*1\r\n\$1\r\nk\r\n", fn(Redis redis): Result<string> {
+        string? job = try redis.waitFirst("k", 1);
+        return Ok(job ?? "nothing");
+    });
+    assertEquals("redis: BLPOP was answered with something else", said);
+    return Ok();
+}
+
+@Test
+fn aWrongAnswerForASessionIsAnError(): Result<void> {
+    string said = try answered(27315, ":5\r\n", fn(Redis redis): Result<string> {
+        match (new RedisSessions(redis).read("k")) {
+            Ok(record) => { return Ok("read"); }
+            Err(e) => { return Ok(e.message()); }
+        }
+    });
+    assertEquals("redis: HMGET was answered with something else", said);
+    return Ok();
+}
