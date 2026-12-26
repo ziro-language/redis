@@ -253,3 +253,18 @@ fn sessionsAreKept(): Result<void> {
         return Ok();
     });
 }
+
+@Test
+fn largeValuesComeBackWhole(): Result<void> {
+    return withRedis(fn(redis) {
+        foreach ([16384, 16385, 65536, 1000003] as size) {
+            Bytes data = new Bytes(size);
+            foreach (0..size as i) data.set(i, (i % 251) as uint8);
+            try redis.setBytes("zi_test:large", data);
+            Bytes back = try redis.getBytes("zi_test:large") ?? new Bytes(0);
+            assertEquals(size, back.length());
+            foreach (0..size as i) { if (back.get(i) != data.get(i)) fail("byte ${i} of ${size} differs"); }
+        }
+        return Ok();
+    });
+}
