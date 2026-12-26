@@ -13,6 +13,11 @@ class RedisConnection {
     public var bool alive = true;
     // Clock::millis of the last answer.
     public var int used = Clock::millis();
+    // The time limit in milliseconds, and for the answer being read: when it first had to wait (0: not yet) and how many
+    // bytes came since.
+    var int limit = 10000;
+    var int since = 0;
+    var int came = 0;
 
     constructor(this.stream);
 
@@ -21,7 +26,6 @@ class RedisConnection {
         match (RedisConnection::reach(config)) {
             Ok(stream) => {
                 RedisConnection c = new RedisConnection(stream);
-                stream.setTimeout(10000);
                 match (c.greet(config)) {
                     Ok => { return Ok(c); }
                     Err(e) => {
@@ -37,9 +41,11 @@ class RedisConnection {
     static fn reach(RedisConfig config): Result<ByteStream> {
         if (!config.tls) {
             TcpStream plain = try TcpStream::connect(config.host, config.port);
+            plain.setTimeout(10000);
             return Ok(plain);
         }
         TlsStream secure = try TlsStream::connect(config.host, config.port, try TlsConfig::client());
+        secure.setTimeout(10000);
         return Ok(secure);
     }
 
@@ -103,6 +109,7 @@ class RedisConnection {
 
     // depth counts the lists around this answer: each is one call deeper, and the stack has an end.
     public fn read(int depth = 0): Result<RedisValue, RedisError> {
+        if (depth == 0) this.since = 0;
         int sign = try this.byte();
         // +OK and -ERR text, up to the end of the line.
         if (sign == 43 || sign == 45) {
@@ -134,7 +141,10 @@ class RedisConnection {
         return Err(this.broken("the server does not speak Redis's protocol"));
     }
 
-    public fn setTimeout(int ms): void { this.stream.setTimeout(ms); }
+    public fn setTimeout(int ms): void {
+        this.limit = ms;
+        this.stream.setTimeout(ms);
+    }
 
     public fn close(): void {
         this.alive = false;
@@ -148,15 +158,35 @@ class RedisConnection {
 
     // ---- the bytes that came ----
 
+    // The limit is for a whole answer, or a server that sends a byte at a time would start it again with each. A large
+    // answer gets a second more for each 4 KB that came.
     fn more(): Result<void, RedisError> {
+        int now = Clock::millis();
+        if (this.since == 0) {
+            this.since = now;
+            this.came = 0;
+        }
+        int left = this.since + this.limit + this.came / 4 - now;
+        if (left <= 0) return Err(this.broken("the server took too long to answer"));
+        this.stream.setTimeout(Int::min(left, this.limit));
+        Result<void, RedisError> got = this.receive();
+        this.stream.setTimeout(this.limit);
+        return got;
+    }
+
+    fn receive(): Result<void, RedisError> {
         match (this.stream.read(this.buffer, 0, this.buffer.length())) {
             Ok(n) => {
                 if (n == 0) return Err(this.broken("the server closed the connection"));
                 this.filled = n;
                 this.position = 0;
+                this.came += n;
                 return Ok();
             }
-            Err(e) => { return Err(this.broken("reading failed: " + e.message())); }
+            Err(e) => {
+                if (e.kind == NetErrorKind::TIMED_OUT) return Err(this.broken("the server took too long to answer"));
+                return Err(this.broken("reading failed: " + e.message()));
+            }
         }
     }
 

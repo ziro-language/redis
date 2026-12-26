@@ -1,8 +1,11 @@
 import Redis;
+import RedisConfig;
+import RedisConnection;
 import RedisSessions;
 import Std.Http.SessionRecord;
 import Std.Io.ByteBuffer;
 import Std.Net.{NetError, TcpListener, TcpStream};
+import Std.Tasks.Tasks;
 import Std.Test.{assertEquals, fail};
 
 // What the client does with a server that answers wrongly. No Redis server is needed: these tests are the server.
@@ -84,5 +87,38 @@ fn aWrongAnswerForASessionIsAnError(): Result<void> {
         }
     });
     assertEquals("redis: HMGET was answered with something else", said);
+    return Ok();
+}
+
+// Begins a long text and sends it a byte at a time.
+fn trickle(TcpListener l): Result<void, NetError> {
+    TcpStream s = try l.accept();
+    Bytes b = new Bytes(4096);
+    try s.read(b, 0, 4096);
+    try s.writeText("\$100\r\n");
+    foreach (0..100 as i) {
+        Tasks::sleep(100);
+        try s.writeText("x");
+    }
+    return Ok();
+}
+
+fn trickler(TcpListener l): void {
+    match (trickle(l)) { Ok => {} Err(e) => {} }
+}
+
+@Test
+fn anAnswerThatTricklesInIsAnError(): Result<void> {
+    TcpListener l = try TcpListener::bind("127.0.0.1", 27316);
+    Job server = spawn trickler(l);
+    RedisConnection c = try RedisConnection::connect(try RedisConfig::parse("redis://127.0.0.1:27316"));
+    c.setTimeout(500);
+    try c.send(RedisConnection::texts([["GET", "k"]]));
+    match (c.read()) {
+        Ok(v) => { fail("answered"); }
+        Err(e) => { assertEquals("redis: the server took too long to answer", e.message()); }
+    }
+    server.cancel();
+    l.close();
     return Ok();
 }
