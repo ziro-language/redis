@@ -33,9 +33,16 @@ public class RedisSessions implements SessionStore {
             ["EXPIRE", this.keyOf(key), left.toString()]];
         if (record.owner != "") {
             all.push(["SADD", this.listOf(record.owner), key]);
-            all.push(["EXPIRE", this.listOf(record.owner), left.toString()]);
+            // The list lives as long as its longest session, or endAllFor would miss that one.
+            all.push(["EVAL", "if redis.call('TTL', KEYS[1]) < tonumber(ARGV[1]) then redis.call('EXPIRE', KEYS[1], ARGV[1]) end return 0",
+                "1", this.listOf(record.owner), left.toString()]);
         }
-        foreach (try this.redis.commands(all) as answer) {
+        return this.all(all);
+    }
+
+    // Several commands, of which none may be refused.
+    fn all(List<List<string>> commands): Result<void, Error> {
+        foreach (try this.redis.commands(commands) as answer) {
             RedisError? refused = answer.asError();
             if (refused != null) return Err(refused);
         }
@@ -51,7 +58,6 @@ public class RedisSessions implements SessionStore {
         List<List<string>> all = [];
         foreach (try this.redis.setMembers(this.listOf(owner)) as key) all.push(["DEL", this.keyOf(key)]);
         all.push(["DEL", this.listOf(owner)]);
-        try this.redis.commands(all);
-        return Ok();
+        return this.all(all);
     }
 }

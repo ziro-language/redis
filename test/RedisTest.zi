@@ -84,6 +84,11 @@ fn textsAndNumbers(): Result<void> {
         try redis.set("zi_test:short", "x", seconds: 1);
         Tasks::sleep(1100);
         assert(try redis.get("zi_test:short") == null);
+        match (redis.set("zi_test:past", "x", seconds: -5)) {
+            Ok => { fail("stored for -5 seconds"); }
+            Err(e) => { assert(e.message().contains("below 0")); }
+        }
+        assert(!(try redis.exists("zi_test:past")));
         match (redis.increment("zi_test:lock")) {
             Ok(n) => { fail("added to a text"); }
             Err(e) => { assert(e is RedisError && e.code == "ERR"); }
@@ -144,6 +149,12 @@ fn listsSetsAndHashes(): Result<void> {
         assertEquals("3", all.get("visits") ?? "");
         assert(try redis.deleteField("zi_test:h", "name"));
         assertEquals(0, (try redis.fields("zi_test:none")).length());
+        // A value that is not text is left out, and the others keep their names.
+        try redis.command(["EVAL", "return redis.call('HSET', KEYS[1], 'raw', string.char(255, 254), 'city', 'Lagos')", "1", "zi_test:h"]);
+        Map<string, string> texts = try redis.fields("zi_test:h");
+        assertEquals("Lagos", texts.get("city") ?? "");
+        assertEquals("3", texts.get("visits") ?? "");
+        assert(!texts.has("raw"));
 
         List<RedisValue> answers = try redis.commands([["SET", "zi_test:m", "1"], ["LPUSH", "zi_test:m", "x"], ["INCR", "zi_test:m"]]);
         assertEquals("OK", answers.get(0).asString() ?? "");
@@ -250,6 +261,10 @@ fn sessionsAreKept(): Result<void> {
         try store.deleteOwner("ada");
         assert(try store.read("k2") == null);
         assert(try store.read("k3") != null);
+        // A short session leaves the list as long as the longest one needs it.
+        try store.write("k4", new SessionRecord(Bytes::of("four"), "bola", soon));
+        try store.write("k5", new SessionRecord(Bytes::of("five"), "bola", soon - 95));
+        assert(try redis.secondsLeft("zi_test:sessions:bola") > 90);
         return Ok();
     });
 }

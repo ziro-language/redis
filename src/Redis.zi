@@ -98,7 +98,9 @@ public class Redis {
     }
 
     /// SET, with EX when seconds is given: the key is gone after that many seconds. Without, it stays.
-    public fn set(string key, string value, int seconds = 0): Result<void> { 
+    /// A number below 0 is an Err, since a text that should end would stay for good.
+    public fn set(string key, string value, int seconds = 0): Result<void> {
+        try Redis::checkSeconds(seconds);
         List<string> words = ["SET", key, value];
         if (seconds > 0) {
             words.push("EX");
@@ -116,6 +118,7 @@ public class Redis {
 
     /// SET for something that is not text.
     public fn setBytes(string key, Bytes value, int seconds = 0): Result<void> {
+        try Redis::checkSeconds(seconds);
         List<Bytes> words = [Bytes::of("SET"), Bytes::of(key), value];
         if (seconds > 0) {
             words.push(Bytes::of("EX"));
@@ -128,6 +131,7 @@ public class Redis {
     /// SET with NX: stores the text only when the key does not exist, and says whether it did. With seconds it makes a
     /// lock: the first program to set it has it until then.
     public fn setIfMissing(string key, string value, int seconds = 0): Result<bool> {
+        try Redis::checkSeconds(seconds);
         List<string> words = ["SET", key, value, "NX"];
         if (seconds > 0) {
             words.push("EX");
@@ -135,6 +139,11 @@ public class Redis {
         }
         RedisValue answer = try this.command(words);
         return Ok(!answer.isNull());
+    }
+
+    static fn checkSeconds(int seconds): Result<void> {
+        if (seconds < 0) return Err(new RedisError("ZIRO", "seconds cannot be below 0, and is ${seconds}"));
+        return Ok();
     }
 
     // ---- objects ----
@@ -273,11 +282,15 @@ public class Redis {
     /// HINCRBY: adds to the number in the field and gives the new one.
     public fn incrementField(string key, string field, int by = 1): Result<int> { return this.number(["HINCRBY", key, field, by.toString()]); }
 
-    /// HGETALL: every field; empty when there is no such key.
+    /// HGETALL: every field; empty when there is no such key. A field that is not text is left out.
     public fn fields(string key): Result<Map<string, string>> {
-        List<string> parts = (try this.command(["HGETALL", key])).strings();
+        List<RedisValue> parts = (try this.command(["HGETALL", key])).items();
         Map<string, string> out = new Map<string, string>();
-        foreach (0..parts.length() / 2 as i) out.set(parts.get(i * 2), parts.get(i * 2 + 1));
+        foreach (0..parts.length() / 2 as i) {
+            string? name = parts.get(i * 2).asString();
+            string? value = parts.get(i * 2 + 1).asString();
+            if (name != null && value != null) out.set(name, value);
+        }
         return Ok(out);
     }
 

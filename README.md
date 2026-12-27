@@ -1,6 +1,6 @@
 # redis
 
-The Redis client for [Ziro](https://github.com/ziro-language/Zi-Lang). It connects to any server that speaks Redis's protocol: one on your machine, or one online such as Upstash. What it stores is plain text and JSON, so programs in other languages can share the same server.
+The Redis client for [Ziro](https://github.com/ziro-language/Ziro). It connects to any server that speaks Redis's protocol: one on your machine, or one online such as Upstash. What it stores is plain text and JSON, so programs in other languages can share the same server.
 
 ```
 zi add redis
