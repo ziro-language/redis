@@ -321,7 +321,7 @@ public class Redis {
     /// What the function it gives sends (PUBLISH) comes into incoming on every server, this one included (SUBSCRIBE, on a
     /// connection of its own). When that connection breaks, it says so in the log and tries again until it is
     /// back; what was sent meanwhile is lost.
-    public fn relay(string channel, Channel<string> incoming): fn(string): Result<void> {
+    public fn relay(string channel, Channel<string> incoming): shared fn(string): Result<void> {
         Job listening = spawn Redis::listen(this.config, channel, incoming);
         return fn(string message) {
             int heard = try this.publish(channel, message);
